@@ -1,280 +1,511 @@
+
 require("dotenv").config();
 
 const express = require("express");
 const session = require("express-session");
 const SQLiteStore = require("connect-sqlite3")(session);
 const sqlite3 = require("sqlite3").verbose();
-const path = require("path");
-const crypto = require("crypto");
 const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
+const path = require("path");
 
 const app = express();
-const PORT = Number(process.env.PORT || 3000);
-const requiredEnv = [
-  "DISCORD_CLIENT_ID", "DISCORD_CLIENT_SECRET", "DISCORD_BOT_TOKEN",
-  "DISCORD_GUILD_ID", "DISCORD_ADMIN_ROLE_ID", "SESSION_SECRET",
-  "DISCORD_REDIRECT_URI"
+
+const PORT = process.env.PORT || 3000;
+
+const required = [
+  "SESSION_SECRET",
+  "DISCORD_CLIENT_ID",
+  "DISCORD_CLIENT_SECRET",
+  "DISCORD_REDIRECT_URI",
+  "DISCORD_BOT_TOKEN",
+  "ADMIN_GUILD_IDS",
+  "ADMIN_ROLE_IDS"
 ];
 
-const missing = requiredEnv.filter((key) => !process.env[key] || process.env[key].startsWith("YOUR_"));
-if (missing.length) {
-  console.warn("Configuration missing in .env:", missing.join(", "));
+for (const key of required) {
+  if (!process.env[key]) {
+    console.error(`Falta configurar ${key} en .env`);
+    process.exit(1);
+  }
 }
 
-app.disable("x-powered-by");
+const db = new sqlite3.Database(
+  path.join(__dirname, "tournament.db")
+);
+
 app.use(helmet({
-  contentSecurityPolicy: {
-    directives: {
-      defaultSrc: ["'self'"],
-      scriptSrc: ["'self'"],
-      styleSrc: ["'self'"],
-      imgSrc: ["'self'", "https://cdn.discordapp.com", "data:"],
-      connectSrc: ["'self'"],
-      objectSrc: ["'none'"],
-      frameAncestors: ["'none'"],
-      upgradeInsecureRequests: null
-    }
-  }
+  contentSecurityPolicy: false
 }));
-app.use(express.json({ limit: "20kb" }));
-app.use(express.urlencoded({ extended: false, limit: "20kb" }));
+
+app.use(express.json({ limit: "100kb" }));
+app.use(express.urlencoded({ extended: true }));
 
 app.use(session({
-  store: new SQLiteStore({ db: "sessions.sqlite", dir: path.join(__dirname, "data") }),
-  name: "th.sid",
-  secret: process.env.SESSION_SECRET || "development-only-change-this-secret",
+  store: new SQLiteStore({
+    db: "sessions.db",
+    dir: __dirname
+  }),
+  secret: process.env.SESSION_SECRET,
   resave: false,
   saveUninitialized: false,
   cookie: {
     httpOnly: true,
-    sameSite: "lax",
     secure: process.env.NODE_ENV === "production",
-    maxAge: 1000 * 60 * 60 * 8
+    sameSite: "lax",
+    maxAge: 24 * 60 * 60 * 1000
   }
 }));
 
-const dbDir = path.join(__dirname, "data");
-require("fs").mkdirSync(dbDir, { recursive: true });
-const db = new sqlite3.Database(path.join(dbDir, "tournament.sqlite"));
+app.use("/api", rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 200,
+  standardHeaders: true,
+  legacyHeaders: false
+}));
+
+const guildIds = process.env.ADMIN_GUILD_IDS
+  .split(",").map(x => x.trim()).filter(Boolean);
+
+const roleIds = process.env.ADMIN_ROLE_IDS
+  .split(",").map(x => x.trim()).filter(Boolean);
+
+function run(sql, params = []) {
+  return new Promise((resolve, reject) => {
+    db.run(sql, params, function (err) {
+      if (err) return reject(err);
+      resolve({ id: this.lastID, changes: this.changes });
+    });
+  });
+}
+
+function get(sql, params = []) {
+  return new Promise((resolve, reject) => {
+    db.get(sql, params, (err, row) => {
+      if (err) return reject(err);
+      resolve(row);
+    });
+  });
+}
+
+function all(sql, params = []) {
+  return new Promise((resolve, reject) => {
+    db.all(sql, params, (err, rows) => {
+      if (err) return reject(err);
+      resolve(rows);
+    });
+  });
+}
 
 db.serialize(() => {
-  db.run(`CREATE TABLE IF NOT EXISTS participants (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    discord_id TEXT NOT NULL UNIQUE,
-    discord_name TEXT NOT NULL,
-    team_name TEXT NOT NULL,
-    mode TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending',
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  )`);
-  db.run(`CREATE TABLE IF NOT EXISTS matches (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    round_name TEXT NOT NULL,
-    match_number INTEGER NOT NULL,
-    player_a TEXT,
-    player_b TEXT,
-    winner TEXT,
-    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(round_name, match_number)
-  )`);
+  db.run(`
+    CREATE TABLE IF NOT EXISTS tournaments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      mode TEXT NOT NULL,
+      status TEXT DEFAULT 'open',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS registrations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tournament_id INTEGER NOT NULL,
+      discord_id TEXT NOT NULL,
+      username TEXT NOT NULL,
+      team_name TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(tournament_id, discord_id),
+      FOREIGN KEY(tournament_id) REFERENCES tournaments(id)
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS matches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tournament_id INTEGER NOT NULL,
+      team_a TEXT NOT NULL,
+      team_b TEXT NOT NULL,
+      winner TEXT,
+      status TEXT DEFAULT 'pending',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(tournament_id) REFERENCES tournaments(id)
+    )
+  `);
 });
 
-const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: true, legacyHeaders: false });
-const registerLimiter = rateLimit({ windowMs: 60 * 60 * 1000, limit: 5, standardHeaders: true, legacyHeaders: false });
+async function discordRequest(url, options = {}) {
+  const response = await fetch(url, options);
+  const data = await response.json().catch(() => ({}));
 
-function configReady() {
-  return requiredEnv.every((key) => process.env[key] && !process.env[key].startsWith("YOUR_"));
+  if (!response.ok) {
+    throw new Error(data.message || "Error de Discord");
+  }
+
+  return data;
 }
-function randomState() {
-  return crypto.randomBytes(24).toString("hex");
-}
+
 function requireLogin(req, res, next) {
-  if (!req.session.user) return res.status(401).json({ error: "Inicia sesión con Discord primero." });
-  next();
-}
-function requireAdmin(req, res, next) {
-  if (!req.session.user || !req.session.user.isAdmin) {
-    return res.status(403).json({ error: "Acceso denegado. Se requiere el rol administrador de Discord." });
+  if (!req.session.user) {
+    return res.status(401).json({
+      error: "Debes iniciar sesión con Discord."
+    });
   }
   next();
 }
-function cleanText(value, max = 50) {
-  return String(value || "").trim().replace(/[<>]/g, "").slice(0, max);
-}
-function discordAvatar(user) {
-  if (!user.avatar) return null;
-  const ext = user.avatar.startsWith("a_") ? "gif" : "png";
-  return `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.${ext}?size=128`;
+
+async function isAdmin(userId) {
+  for (const guildId of guildIds) {
+    try {
+      const member = await discordRequest(
+        `https://discord.com/api/v10/guilds/${guildId}/members/${userId}`,
+        {
+          headers: {
+            Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}`
+          }
+        }
+      );
+
+      if (member.roles?.some(role => roleIds.includes(role))) {
+        return true;
+      }
+    } catch (error) {
+      // El usuario puede no pertenecer a este servidor.
+    }
+  }
+
+  return false;
 }
 
-app.get("/auth/discord", authLimiter, (req, res) => {
-  if (!configReady()) return res.status(503).send("Configura las variables de Discord en el archivo .env primero.");
-  req.session.oauthState = randomState();
+async function requireAdmin(req, res, next) {
+  try {
+    if (!req.session.user) {
+      return res.status(401).json({ error: "No has iniciado sesión." });
+    }
+
+    const admin = await isAdmin(req.session.user.id);
+
+    if (!admin) {
+      return res.status(403).json({
+        error: "No tienes permisos de administrador."
+      });
+    }
+
+    next();
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: "No se pudieron verificar los permisos." });
+  }
+}
+
+// SALUD DEL SERVIDOR
+app.get("/api/health", (req, res) => {
+  res.json({
+    status: "online",
+    project: "Tournament Hunter"
+  });
+});
+
+// INICIO DE SESIÓN DISCORD
+app.get("/api/auth/discord", (req, res) => {
   const params = new URLSearchParams({
     client_id: process.env.DISCORD_CLIENT_ID,
-    response_type: "code",
     redirect_uri: process.env.DISCORD_REDIRECT_URI,
-    scope: "identify",
-    state: req.session.oauthState
+    response_type: "code",
+    scope: "identify"
   });
-  res.redirect(`https://discord.com/oauth2/authorize?${params.toString()}`);
+
+  res.redirect(
+    `https://discord.com/oauth2/authorize?${params}`
+  );
 });
 
-app.get("/auth/discord/callback", authLimiter, async (req, res) => {
+// REGRESO DE DISCORD
+app.get("/api/auth/discord/callback", async (req, res) => {
   try {
-    const { code, state, error } = req.query;
-    if (error) return res.redirect("/?login=cancelled");
-    if (!code || !state || state !== req.session.oauthState) return res.status(400).send("Estado de inicio de sesión inválido.");
-    delete req.session.oauthState;
+    const code = req.query.code;
 
-    const tokenResponse = await fetch("https://discord.com/api/oauth2/token", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        client_id: process.env.DISCORD_CLIENT_ID,
-        client_secret: process.env.DISCORD_CLIENT_SECRET,
-        grant_type: "authorization_code",
-        code: String(code),
-        redirect_uri: process.env.DISCORD_REDIRECT_URI
-      })
-    });
-    if (!tokenResponse.ok) throw new Error("Discord OAuth token exchange failed");
-    const tokenData = await tokenResponse.json();
-
-    const userResponse = await fetch("https://discord.com/api/users/@me", {
-      headers: { Authorization: `Bearer ${tokenData.access_token}` }
-    });
-    if (!userResponse.ok) throw new Error("Could not get Discord user");
-    const user = await userResponse.json();
-
-    const memberResponse = await fetch(
-      `https://discord.com/api/guilds/${process.env.DISCORD_GUILD_ID}/members/${user.id}`,
-      { headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` } }
-    );
-
-    let isAdmin = false;
-    if (memberResponse.ok) {
-      const member = await memberResponse.json();
-      isAdmin = Array.isArray(member.roles) && member.roles.includes(process.env.DISCORD_ADMIN_ROLE_ID);
+    if (!code) {
+      return res.status(400).send("Falta el código de Discord.");
     }
 
-    req.session.regenerate((err) => {
-      if (err) return res.status(500).send("No se pudo iniciar la sesión.");
-      req.session.user = {
-        id: user.id,
-        username: user.username,
-        globalName: user.global_name || user.username,
-        avatar: discordAvatar(user),
-        isAdmin
-      };
-      req.session.save(() => res.redirect(isAdmin ? "/admin.html" : "/"));
-    });
-  } catch (err) {
-    console.error("Discord login error:", err.message);
-    res.status(500).send("No se pudo completar el inicio de sesión con Discord. Revisa la configuración.");
+    const tokenData = await discordRequest(
+      "https://discord.com/api/v10/oauth2/token",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body: new URLSearchParams({
+          client_id: process.env.DISCORD_CLIENT_ID,
+          client_secret: process.env.DISCORD_CLIENT_SECRET,
+          grant_type: "authorization_code",
+          code,
+          redirect_uri: process.env.DISCORD_REDIRECT_URI
+        })
+      }
+    );
+
+    const user = await discordRequest(
+      "https://discord.com/api/v10/users/@me",
+      {
+        headers: {
+          Authorization: `Bearer ${tokenData.access_token}`
+        }
+      }
+    );
+
+    req.session.user = {
+      id: user.id,
+      username: user.username,
+      avatar: user.avatar
+    };
+
+    res.redirect("/");
+  } catch (error) {
+    console.error("Discord login:", error);
+    res.status(500).send("No se pudo iniciar sesión con Discord.");
   }
 });
 
-app.post("/auth/logout", (req, res) => {
+// USUARIO ACTUAL
+app.get("/api/me", requireLogin, async (req, res) => {
+  const admin = await isAdmin(req.session.user.id);
+
+  res.json({
+    user: req.session.user,
+    admin
+  });
+});
+
+// CERRAR SESIÓN
+app.post("/api/logout", (req, res) => {
   req.session.destroy(() => {
-    res.clearCookie("th.sid");
-    res.json({ ok: true });
+    res.clearCookie("connect.sid");
+    res.json({ success: true });
   });
 });
 
-app.get("/api/me", (req, res) => {
-  res.json({ user: req.session.user || null });
+// LISTAR TORNEOS
+app.get("/api/tournaments", async (req, res) => {
+  try {
+    const tournaments = await all(
+      "SELECT * FROM tournaments ORDER BY id DESC"
+    );
+    res.json(tournaments);
+  } catch (error) {
+    res.status(500).json({ error: "Error al cargar torneos." });
+  }
 });
 
-app.post("/api/register", requireLogin, registerLimiter, (req, res) => {
-  const teamName = cleanText(req.body.teamName, 40);
-  const mode = cleanText(req.body.mode, 10);
-  const allowedModes = ["1v1", "2v2", "3v3"];
-  if (teamName.length < 2) return res.status(400).json({ error: "El nombre del equipo debe tener al menos 2 caracteres." });
-  if (!allowedModes.includes(mode)) return res.status(400).json({ error: "Selecciona un modo válido." });
+// CREAR TORNEO
+app.post("/api/tournaments", requireAdmin, async (req, res) => {
+  try {
+    const { name, mode } = req.body;
+    const validModes = ["1v1", "2v2", "3v3"];
 
-  db.run(
-    `INSERT INTO participants (discord_id, discord_name, team_name, mode) VALUES (?, ?, ?, ?)`,
-    [req.session.user.id, req.session.user.globalName, teamName, mode],
-    function (err) {
-      if (err && err.code === "SQLITE_CONSTRAINT") return res.status(409).json({ error: "Ya tienes una inscripción registrada." });
-      if (err) return res.status(500).json({ error: "No se pudo guardar la inscripción." });
-      res.json({ ok: true, message: "¡Inscripción enviada! Queda pendiente de revisión." });
+    if (
+      typeof name !== "string" ||
+      !name.trim() ||
+      name.length > 100 ||
+      !validModes.includes(mode)
+    ) {
+      return res.status(400).json({ error: "Datos del torneo inválidos." });
     }
-  );
+
+    const result = await run(
+      "INSERT INTO tournaments (name, mode) VALUES (?, ?)",
+      [name.trim(), mode]
+    );
+
+    res.status(201).json({
+      success: true,
+      id: result.id
+    });
+  } catch (error) {
+    res.status(500).json({ error: "No se pudo crear el torneo." });
+  }
 });
 
-app.get("/api/public/matches", (req, res) => {
-  db.all(
-    `SELECT id, round_name, match_number, player_a, player_b, winner FROM matches ORDER BY id ASC`,
-    [],
-    (err, rows) => {
-      if (err) return res.status(500).json({ error: "No se pudieron cargar los partidos." });
-      res.json({ matches: rows });
+// CERRAR O ABRIR TORNEO
+app.patch("/api/tournaments/:id/status", requireAdmin, async (req, res) => {
+  try {
+    const { status } = req.body;
+
+    if (!["open", "closed", "finished"].includes(status)) {
+      return res.status(400).json({ error: "Estado inválido." });
     }
-  );
-});
 
-app.get("/api/admin/participants", requireAdmin, (req, res) => {
-  db.all(
-    `SELECT id, discord_name, team_name, mode, status, created_at FROM participants ORDER BY created_at DESC`,
-    [],
-    (err, rows) => {
-      if (err) return res.status(500).json({ error: "No se pudo cargar el registro." });
-      res.json({ participants: rows });
+    const result = await run(
+      "UPDATE tournaments SET status = ? WHERE id = ?",
+      [status, req.params.id]
+    );
+
+    if (!result.changes) {
+      return res.status(404).json({ error: "Torneo no encontrado." });
     }
-  );
+
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: "No se pudo actualizar." });
+  }
 });
 
-app.patch("/api/admin/participants/:id", requireAdmin, (req, res) => {
-  const status = cleanText(req.body.status, 20);
-  if (!["pending", "approved", "rejected"].includes(status)) return res.status(400).json({ error: "Estado inválido." });
-  db.run("UPDATE participants SET status = ? WHERE id = ?", [status, Number(req.params.id)], function (err) {
-    if (err) return res.status(500).json({ error: "No se pudo actualizar el participante." });
-    if (!this.changes) return res.status(404).json({ error: "Participante no encontrado." });
-    res.json({ ok: true });
-  });
-});
+// INSCRIPCIÓN
+app.post("/api/tournaments/:id/register", requireLogin, async (req, res) => {
+  try {
+    const tournament = await get(
+      "SELECT * FROM tournaments WHERE id = ?",
+      [req.params.id]
+    );
 
-app.get("/api/admin/matches", requireAdmin, (req, res) => {
-  db.all("SELECT * FROM matches ORDER BY id ASC", [], (err, rows) => {
-    if (err) return res.status(500).json({ error: "No se pudieron cargar los partidos." });
-    res.json({ matches: rows });
-  });
-});
-
-app.post("/api/admin/matches", requireAdmin, (req, res) => {
-  const roundName = cleanText(req.body.roundName, 30);
-  const matchNumber = Number(req.body.matchNumber);
-  const playerA = cleanText(req.body.playerA, 40);
-  const playerB = cleanText(req.body.playerB, 40);
-  const winner = cleanText(req.body.winner, 40);
-  if (!roundName || !Number.isInteger(matchNumber) || matchNumber < 1) return res.status(400).json({ error: "Ronda y número de partido son obligatorios." });
-  if (winner && winner !== playerA && winner !== playerB) return res.status(400).json({ error: "El ganador debe ser uno de los participantes del partido." });
-
-  db.run(
-    `INSERT INTO matches (round_name, match_number, player_a, player_b, winner)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(round_name, match_number) DO UPDATE SET
-       player_a=excluded.player_a, player_b=excluded.player_b, winner=excluded.winner, updated_at=CURRENT_TIMESTAMP`,
-    [roundName, matchNumber, playerA || null, playerB || null, winner || null],
-    function (err) {
-      if (err) return res.status(500).json({ error: "No se pudo guardar el partido." });
-      res.json({ ok: true });
+    if (!tournament || tournament.status !== "open") {
+      return res.status(400).json({
+        error: "El torneo no está disponible."
+      });
     }
-  );
+
+    const teamName = typeof req.body.team_name === "string"
+      ? req.body.team_name.trim().slice(0, 60)
+      : "";
+
+    await run(
+      `INSERT INTO registrations
+       (tournament_id, discord_id, username, team_name)
+       VALUES (?, ?, ?, ?)`,
+      [
+        tournament.id,
+        req.session.user.id,
+        req.session.user.username,
+        teamName
+      ]
+    );
+
+    res.status(201).json({ success: true });
+  } catch (error) {
+    if (error.message.includes("UNIQUE")) {
+      return res.status(409).json({
+        error: "Ya estás inscrito en este torneo."
+      });
+    }
+
+    res.status(500).json({ error: "No se pudo completar la inscripción." });
+  }
 });
 
-app.delete("/api/admin/matches/:id", requireAdmin, (req, res) => {
-  db.run("DELETE FROM matches WHERE id = ?", [Number(req.params.id)], function (err) {
-    if (err) return res.status(500).json({ error: "No se pudo eliminar el partido." });
-    if (!this.changes) return res.status(404).json({ error: "Partido no encontrado." });
-    res.json({ ok: true });
-  });
+// VER INSCRITOS
+app.get("/api/tournaments/:id/registrations", requireAdmin, async (req, res) => {
+  try {
+    const registrations = await all(
+      "SELECT * FROM registrations WHERE tournament_id = ? ORDER BY id ASC",
+      [req.params.id]
+    );
+
+    res.json(registrations);
+  } catch (error) {
+    res.status(500).json({ error: "Error al cargar inscritos." });
+  }
 });
 
+// CREAR PARTIDA
+app.post("/api/matches", requireAdmin, async (req, res) => {
+  try {
+    const { tournament_id, team_a, team_b } = req.body;
+
+    if (
+      !Number.isInteger(Number(tournament_id)) ||
+      typeof team_a !== "string" ||
+      typeof team_b !== "string" ||
+      !team_a.trim() ||
+      !team_b.trim() ||
+      team_a.length > 100 ||
+      team_b.length > 100 ||
+      team_a.trim() === team_b.trim()
+    ) {
+      return res.status(400).json({ error: "Datos de partida inválidos." });
+    }
+
+    const tournament = await get(
+      "SELECT id FROM tournaments WHERE id = ?",
+      [tournament_id]
+    );
+
+    if (!tournament) {
+      return res.status(404).json({ error: "Torneo no encontrado." });
+    }
+
+    const result = await run(
+      "INSERT INTO matches (tournament_id, team_a, team_b) VALUES (?, ?, ?)",
+      [tournament_id, team_a.trim(), team_b.trim()]
+    );
+
+    res.status(201).json({ success: true, id: result.id });
+  } catch (error) {
+    res.status(500).json({ error: "No se pudo crear la partida." });
+  }
+});
+
+// LISTAR PARTIDAS
+app.get("/api/tournaments/:id/matches", async (req, res) => {
+  try {
+    const matches = await all(
+      "SELECT * FROM matches WHERE tournament_id = ? ORDER BY id ASC",
+      [req.params.id]
+    );
+
+    res.json(matches);
+  } catch (error) {
+    res.status(500).json({ error: "Error al cargar partidas." });
+  }
+});
+
+// REGISTRAR GANADOR
+app.patch("/api/matches/:id/winner", requireAdmin, async (req, res) => {
+  try {
+    const { winner } = req.body;
+
+    if (typeof winner !== "string" || !winner.trim() || winner.length > 100) {
+      return res.status(400).json({ error: "Ganador inválido." });
+    }
+
+    const match = await get(
+      "SELECT * FROM matches WHERE id = ?",
+      [req.params.id]
+    );
+
+    if (!match) {
+      return res.status(404).json({ error: "Partida no encontrada." });
+    }
+
+    if (![match.team_a, match.team_b].includes(winner.trim())) {
+      return res.status(400).json({ error: "El ganador debe ser uno de los equipos." });
+    }
+
+    await run(
+      "UPDATE matches SET winner = ?, status = 'finished' WHERE id = ?",
+      [winner.trim(), req.params.id]
+    );
+
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: "No se pudo registrar el ganador." });
+  }
+});
+
+// ARCHIVOS DE LA PÁGINA
 app.use(express.static(path.join(__dirname, "public")));
-app.get("*", (req, res) => res.sendFile(path.join(__dirname, "public", "index.html")));
 
-app.listen(PORT, () => console.log(`Tournament Hunter running on http://localhost:${PORT}`));
+app.get("*", (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "index.html"));
+});
+
+// ERRORES
+app.use((err, req, res, next) => {
+  console.error(err);
+  res.status(500).json({ error: "Error interno del servidor." });
+});
+
+app.listen(PORT, () => {
+  console.log(`Tournament Hunter activo en puerto ${PORT}`);
+});
