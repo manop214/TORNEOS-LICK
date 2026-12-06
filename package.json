@@ -2,18 +2,13 @@
 {
   "name": "tournament-hunter",
   "version": "1.0.0",
-  "private": true,
-  "description": "Tournament registration and admin dashboard with Discord role verification",
+  "description": "Sistema de torneos para Discord",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js",
-    "dev": "node --watch server.js"
-  },
-  "engines": {
-    "node": ">=20"
+    "start": "node server.js"
   },
   "dependencies": {
-    "connect-sqlite3": "^0.9.15",
+    "connect-sqlite3": "^0.9.16",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "express-rate-limit": "^7.5.0",
@@ -22,4 +17,3 @@
     "sqlite3": "^5.1.7"
   }
 }
-
